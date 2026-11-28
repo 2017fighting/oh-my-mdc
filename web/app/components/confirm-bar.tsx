@@ -2,6 +2,7 @@ import * as React from "react";
 import { cn } from "cn";
 
 import { Button } from "~/components/ui/button";
+import { ROW_ACTION_SIZE } from "~/components/row-action";
 
 /**
  * ConfirmBar 是「不可逆动作先说后果，再给按钮」（DESIGN 的 Consequence-First Rule）。
@@ -24,6 +25,8 @@ export function ConfirmBar({
   cancelLabel = "取消",
   tone = "progress",
   busy = false,
+  actionClassName = ROW_ACTION_SIZE,
+  confirmIcon,
   onConfirm,
   onCancel,
   cancelFocusRef,
@@ -37,6 +40,10 @@ export function ConfirmBar({
   /** 琥珀是「会被拉回去重做」，红是「会删掉东西」——按后果的不可逆程度选，不按子系统。 */
   tone?: "progress" | "danger";
   busy?: boolean;
+  /** 确认/取消按钮尺寸类名，默认 ROW_ACTION_SIZE（抽屉传 PANEL_ACTION_SIZE）。 */
+  actionClassName?: string;
+  /** 可选确认按钮前置图标（例如抽屉的旋转箭头）。 */
+  confirmIcon?: React.ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
   /** 取消后焦点回到哪：通常是打开确认条的那颗按钮。 */
@@ -83,15 +90,16 @@ export function ConfirmBar({
       <div className="flex flex-wrap items-center gap-2">
         <Button
           ref={confirmRef}
-          className="h-11 px-3 dense md:h-7 md:px-2.5 md:text-xs"
+          className={actionClassName}
           disabled={busy}
           onClick={onConfirm}
         >
+          {confirmIcon}
           {confirmLabel}
         </Button>
         <Button
           variant="ghost"
-          className="h-11 px-3 dense md:h-7 md:px-2.5 md:text-xs"
+          className={actionClassName}
           onClick={cancel}
         >
           {cancelLabel}

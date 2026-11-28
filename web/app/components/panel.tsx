@@ -1,5 +1,4 @@
 import * as React from "react";
-import { createPortal } from "react-dom";
 import { Link } from "react-router";
 import { AlertTriangle, ArrowUp, ChevronRight, CircleDashed, Loader2, Plus, RefreshCw, RotateCcw, Search, X } from "lucide-react";
 import { cn } from "cn";
@@ -15,7 +14,7 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Separator } from "~/components/ui/separator";
 import { Notice, TextInput, Field } from "~/components/form";
 import { useNow } from "~/lib/clock";
-import { focusablesIn, holdShellInert } from "~/lib/modal";
+import { useModalDialog } from "~/lib/modal";
 import { CONFUSABLES, MISSING_FACE_LABELS, STATUS_NAMES, STATUS_NOTES, STATUS_ORDER, WIZARD_CONFUSABLES } from "~/lib/copy";
 import { groupByNumber, groupStuck, oldestCreatedAt, attentionRowCount, type FailureGroup, type StuckGroup } from "~/lib/attention";
 import {
@@ -80,13 +79,6 @@ export const LOOP_LABELS: Record<LoopName, string> = {
 /** LOOP_ORDER 是四条循环的固定顺序：与后端 loops.All 一致（指标与面板同源）。 */
 export const LOOP_ORDER: LoopName[] = ["poll", "reconcile", "sidefx", "subscription"];
 
-/**
- * 外壳的 inert 是共享的：抽屉与帮助浮层都可能要求它，谁也不能替另一半撤掉。
- *
- * 以前帮助浮层的清理靠 `document.querySelector('aside[role="dialog"]')` 猜
- * 「抽屉还开着吗」：抽屉恰好在这时关掉，外壳的 inert 就被提前撤掉，底下又能点。
- * 改用计数之后，两个弹层各拿一只把手，最后一个放手才真的放手。
- */
 /** Panel 是面板：统计卡 → 「需要人工」区 → 待补齐 → 稠密任务表 → 副作用队列 → 维护 → 循环健康（规格 §8.2）。 */
 export function Panel({
   overview,
@@ -105,6 +97,7 @@ export function Panel({
   onHelpOpen,
   onQuery,
   onRefresh,
+  onAutoRefresh,
 }: {
   overview: Overview | null;
   tasks: TaskRow[];
@@ -137,6 +130,7 @@ export function Panel({
   onHelpOpen: (open: boolean) => void;
   onQuery: (next: PanelQuery) => void;
   onRefresh: () => Promise<void>;
+  onAutoRefresh?: () => Promise<void>;
 }) {
   const [selected, setSelected] = React.useState<string | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
@@ -148,46 +142,18 @@ export function Panel({
   // 而「刚才那一按成了没有」的播报位必须一直在树上——活区带内容挂载就不会播报。
   const receiptsState = useReceipts();
 
-  // 打开抽屉的人和归还焦点的人都必须是 Panel：触发元素在打开的那一刻是焦点，
-  // 而 inert 一挂上去焦点就被浏览器挪走了，晚一步再记就只记得住「关闭按钮」。
-  const previousFocus = React.useRef<HTMLElement | null>(null);
   const openTask = React.useCallback((movieID: string) => {
-    // 只在抽屉第一次打开时记住触发它的那一行：抽屉里按 j/k 换任务时，焦点已经在
-    // 抽屉内部，把它记成「来处」会让 Esc 把人送到一个不存在的行上，最后掉到 #main。
-    if (previousFocus.current === null) {
-      previousFocus.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
     setSelected(movieID);
   }, []);
-
-  // 抽屉是模态：整个外壳 inert，页面不跟着滚；关掉时先撤 inert 再还焦点，
-  // 顺序反了的话 focus() 会被 inert 子树吞掉，人就被扔回页首。
-  // 抽屉 portal 到 body，才能既 inert 外壳、又让自己可点。
-  React.useEffect(() => {
-    if (!selected) return;
-    const releaseShell = holdShellInert();
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      releaseShell();
-      document.body.style.overflow = previousOverflow;
-      const target = previousFocus.current;
-      previousFocus.current = null;
-      if (target?.isConnected) target.focus();
-      else document.getElementById("main")?.focus();
-    };
-  }, [selected]);
 
   // ---- 快捷键：Alex 主循环的加速器（brief：/、r、j/k、?；输入框内静默；桌面 only）----
   // 它们是焦点的别名，不是第二套导航：r 只触发「焦点所在行」的动作，j/k 只在
   // 抽屉内走当前任务表顺序；触屏设备（无精确指针）不响应，手机零提示。
-  const helpCloseRef = React.useRef<HTMLButtonElement>(null);
-  const helpDialogRef = React.useRef<HTMLElement>(null);
-  const helpReturnRef = React.useRef<HTMLElement | null>(null);
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      // 手工登记弹层开着时屏蔽全部面板快捷键，防止背后打开帮助或刷新页面。
+      if (registerOpen) return;
       const target = event.target;
       if (
         target instanceof HTMLInputElement ||
@@ -201,16 +167,10 @@ export function Panel({
       const isHelp = event.key === "?" || (event.code === "Slash" && event.shiftKey);
       if (isHelp) {
         event.preventDefault();
-        if (!helpOpen) {
-          helpReturnRef.current =
-            document.activeElement instanceof HTMLElement ? document.activeElement : null;
-          onHelpOpen(true);
-        } else {
-          onHelpOpen(false);
-        }
+        onHelpOpen(!helpOpen);
         return;
       }
-      // 帮助浮层开着时其余键不响应（Esc 由浮层自己在 capture 阶段接住）。
+      // 帮助浮层开着时其余键不响应（Esc 由原生 <dialog> 接住）。
       if (helpOpen) return;
 
       // Shift+R = 重新读取面板。刷屏、盯着一轮对账等结果是值班时最常做的动作，
@@ -223,7 +183,7 @@ export function Panel({
 
       const drawerOpen = selected !== null;
       if (event.key === "/" && !event.shiftKey) {
-        // 抽屉开着时搜索在外壳 inert 里，聚焦不到。
+        // 抽屉开着时搜索在背景 inert 里，聚焦不到。
         if (drawerOpen) return;
         event.preventDefault();
         document.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
@@ -239,7 +199,7 @@ export function Panel({
       }
       if (event.key === "r") {
         event.preventDefault();
-        // r 是焦点的别名：抽屉里=抽屉那颗；行内=焦点所在组的那颗；设有上下文
+        // r 是焦点的别名：抽屉里=抽屉那颗；行内=焦点所在组的那颗；没有上下文
         // 时先聚焦第一颗可按的（与既有交接同一选择器），不盲按。
         if (drawerOpen) {
           document
@@ -255,10 +215,6 @@ export function Panel({
           inGroup.click();
           return;
         }
-        // r 在没有上下文时把焦点交给「第一颗可按的重试」——这是刻意的接力，不是撞运气。
-        // 今天全站只有 VersionGroup 一处挂 data-retry。什么时候重看：出现第二处（比如
-        // 副作用行也挂上）时，这四处查询必须收进一个容器 ref——否则 r 与收尾的焦点
-        // 交接会静默改道到另一块区域，而屏幕上看不出它改过。
         document
           .querySelector<HTMLElement>("[data-retry]:not([disabled])")
           ?.focus();
@@ -266,24 +222,22 @@ export function Panel({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected, tasks, openTask, helpOpen, onHelpOpen, onRefresh]);
+  }, [selected, tasks, openTask, helpOpen, registerOpen, onHelpOpen, onRefresh]);
 
   // ---- 自动复读：值班台不能静止 ----
   //
   // 面板以前只在挂载、翻页、改筛选与按「刷新」时读一次，于是「看着流水线」这半个职责
   // 其实是靠人肉轮询完成的：一屏「3 分钟前」能挂到标签页关掉为止。现在只要页签可见、
-  // 没有抽屉或帮助浮层开着，就按清单轮询的间隔静默重读一次，`上次读取` 因此一直是真话。
-  //
-  // 读失败不在这里说话：错误条由 home.tsx 的 Notice 承担，静默重读的职责只是别撒谎。
-  // 打开抽屉时暂停：抽屉读的是当前这页的任务数据，行在背后被换掉比看到旧数据更坑。
+  // 没有弹层开着，就按清单轮询的间隔静默重读一次，`上次读取` 因此一直是真话。
   React.useEffect(() => {
     if (!autoRefreshMs) return;
-    if (selected !== null || helpOpen) return;
+    if (selected !== null || helpOpen || registerOpen) return;
     let inFlight = false;
+    const pollRefresh = onAutoRefresh ?? onRefresh;
     const read = () => {
       if (inFlight || document.visibilityState !== "visible") return;
       inFlight = true;
-      void onRefresh().finally(() => {
+      void pollRefresh().finally(() => {
         inFlight = false;
       });
     };
@@ -297,50 +251,7 @@ export function Panel({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [autoRefreshMs, selected, helpOpen, onRefresh]);
-
-  // 帮助浮层的模态：与抽屉同一套规矩（inert 外壳 + Tab 在内部循环 + 背景不滚 + Esc + 焦点归还），
-  // 抽屉开着时连抽屉一起 inert；Esc 在 capture 阶段接住并 stopPropagation，不会连抽屉一起关。
-  React.useEffect(() => {
-    if (!helpOpen) return;
-    const releaseShell = holdShellInert();
-    const drawer = document.querySelector<HTMLElement>("aside[role=\"dialog\"]");
-    drawer?.setAttribute("inert", "");
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    helpCloseRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onHelpOpen(false);
-        return;
-      }
-      // 模态就得把 Tab 也管住：只抢 Esc 的弹层，键盘人一下 Tab 就回到了背后的页面上。
-      if (event.key !== "Tab" || !helpDialogRef.current) return;
-      const items = focusablesIn(helpDialogRef.current);
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      document.body.style.overflow = previousOverflow;
-      drawer?.removeAttribute("inert");
-      releaseShell();
-      const back = helpReturnRef.current;
-      helpReturnRef.current = null;
-      if (back?.isConnected) back.focus();
-    };
-  }, [helpOpen, onHelpOpen]);
+  }, [autoRefreshMs, selected, helpOpen, registerOpen, onRefresh, onAutoRefresh]);
 
   const counts = overview?.counts;
   // 统计行只放「还在动」的两个数。已入库是永远不需要动作的那个，挪到右端与新鲜度
@@ -523,13 +434,14 @@ export function Panel({
                   ))}
                 </ul>
 
-                <div className="hidden overflow-x-auto lg:block">
+                <div tabIndex={0} role="region" aria-label="任务列表" className="hidden overflow-x-auto lg:block">
                 <table className="w-full table-fixed border-collapse dense lg:min-w-[34rem]">
+                  <caption className="sr-only">任务列表</caption>
                   <colgroup>
                     <col className="w-[11rem]" />
                     <col className="w-[6.5rem]" />
                     <col />
-                    <col className="w-[6.5rem]" />
+                    <col className="w-[8rem]" />
                     <col className="w-8" />
                   </colgroup>
                   <thead>
@@ -723,14 +635,11 @@ export function Panel({
         </Card>
       </div>
 
-      {selected ? (
-        <TaskDrawer
-          key={selected}
-          movieID={selected}
-          onClose={() => setSelected(null)}
-          onRefresh={onRefresh}
-        />
-      ) : null}
+      <TaskDrawer
+        movieID={selected}
+        onClose={() => setSelected(null)}
+        onRefresh={onRefresh}
+      />
 
       <RegisterDialog
         open={registerOpen}
@@ -739,15 +648,10 @@ export function Panel({
         onRefresh={onRefresh}
       />
 
-      {helpOpen ? (
-        <ShortcutsHelp
-          onClose={() => onHelpOpen(false)}
-          closeRef={helpCloseRef}
-          dialogRef={helpDialogRef}
-        />
-      ) : null}
-
-      <BackToTop />
+      <ShortcutsHelp
+        open={helpOpen}
+        onClose={() => onHelpOpen(false)}
+      />
     </>
   );
 }
@@ -986,25 +890,40 @@ function MaintenanceSummary({
  * BackToTop 是「滚到一万多像素之后怎么回去」的答案。
  *
  * 只在滚过一屏半之后出现，落在右下拇指区；衰减动效的用户直接被送到顶（不滑）。
- * 它不带阴影（DESIGN 的 Hairline Depth Rule），位置在 DOM 末尾。
+ * 隐藏或激活时把焦点交还 `#main`，避免焦点在控件消失后掉回 `body`。
  */
-function BackToTop() {
+export function BackToTop() {
   const [shown, setShown] = React.useState(false);
+  const btnRef = React.useRef<HTMLButtonElement>(null);
+
   React.useEffect(() => {
     const onScroll = () => setShown(window.scrollY > 1200);
     onScroll();
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
-  if (!shown) return null;
+
+  React.useEffect(() => {
+    if (!shown && document.activeElement === btnRef.current) {
+      document.getElementById("main")?.focus({ preventScroll: true });
+    }
+  }, [shown]);
+
   return (
     <button
+      ref={btnRef}
       type="button"
+      tabIndex={shown ? 0 : -1}
+      aria-hidden={!shown}
       onClick={() => {
         const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         window.scrollTo({ top: 0, behavior: reduce ? "auto" : "smooth" });
+        document.getElementById("main")?.focus({ preventScroll: true });
       }}
-      className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-30 inline-flex h-11 items-center gap-1.5 rounded-lg border bg-card px-3 text-xs font-medium transition-colors hover:bg-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      className={cn(
+        "fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-30 inline-flex min-h-11 items-center gap-1.5 rounded-lg border bg-card px-3 py-2 text-xs font-medium transition-colors hover:bg-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        !shown && "pointer-events-none invisible opacity-0",
+      )}
     >
       <ArrowUp className="size-3.5" aria-hidden />
       回到顶部
@@ -1488,7 +1407,7 @@ function VersionGroup({
             return (
               <li key={item.infohash} className="space-y-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                  <Badge variant="outline" className="h-5 font-normal text-muted-foreground">
+                  <Badge variant="tag" className="font-normal">
                     {versionIdentity(item)}
                   </Badge>
                   <Badge
@@ -2125,7 +2044,7 @@ function TaskFilters({ query, onQuery }: { query: PanelQuery; onQuery: (next: Pa
   return (
     <div className="border-b px-4 pb-2.5">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative flex items-center sm:w-64">
+        <search className="relative flex items-center sm:w-64">
           <Search
             className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
             aria-hidden
@@ -2136,13 +2055,17 @@ function TaskFilters({ query, onQuery }: { query: PanelQuery; onQuery: (next: Pa
             onChange={(event) => setDraft(event.target.value)}
             placeholder="搜番号或 movie_id"
             aria-label="搜番号或 movie_id"
-            className="h-11 pl-8 md:h-8"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            className="pl-8"
           />
-        </div>
+        </search>
         {/* 手机上五个 chip 一行放不下，折成 4+1 会让「失败」孤悬第二行：
             改成横滑一行（sm 起恢复换行）。 */}
         <div
-          className="flex items-center gap-2 overflow-x-auto sm:flex-wrap sm:overflow-visible"
+          className="filter-scroll-fade -my-1 flex items-center gap-2 overflow-x-auto px-0.5 py-1 sm:my-0 sm:flex-wrap sm:overflow-visible sm:p-0"
           role="group"
           aria-label="按状态筛选"
         >
@@ -2163,7 +2086,7 @@ function TaskFilters({ query, onQuery }: { query: PanelQuery; onQuery: (next: Pa
                 // 上面那张卡，两者尺度不同。筛选条下不再常驻解释：词不再撒谎，
                 // 空状态里那一次说清就够了。
                 className={cn(
-                  "h-11 shrink-0 rounded-lg px-3 dense transition-colors md:h-7 md:px-2.5 md:text-xs",
+                  "min-h-11 shrink-0 rounded-lg px-3 py-1.5 dense transition-colors md:min-h-7 md:px-2.5 md:py-1 md:text-xs",
                   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                   current
                     ? "bg-secondary font-medium text-secondary-foreground"
@@ -2299,7 +2222,7 @@ function VersionChip({ version }: { version: TaskVersion }) {
       variant="outline"
       title={`${version.label || sourceLabel(version.source)} · ${state.label} · ${version.infohash}`}
       aria-label={`${version.label || sourceLabel(version.source)}，${state.label}`}
-      className={cn("h-5 max-w-28 font-normal", state.className)}
+      className={cn("max-w-28 font-normal", state.className)}
     >
       <span className="truncate">{name}</span>
       <span className="shrink-0">{state.label}</span>
@@ -2358,17 +2281,21 @@ function TaskDrawer({
   onClose,
   onRefresh,
 }: {
-  movieID: string;
+  movieID: string | null;
   onClose: () => void;
   onRefresh: () => Promise<void>;
 }) {
-  const [detail, setDetail] = React.useState<TaskDetail | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-  // 强制重刮的确认条住在这里而不是在按钮组里：遮罩要知道「确认条正开着」，
+  const [detailState, setDetailState] = React.useState<{ movieID: string; data: TaskDetail } | null>(null);
+  const [errorState, setErrorState] = React.useState<{ movieID: string; message: string } | null>(null);
+  // 强制重刮的确认条住在这里而不是在按钮组里：遮罩与 Esc 都要知道「确认条正开着」，
   // 否则一次误触就把刚写清后果的那句话关掉，人还得重新走一遍。
-  const [confirming, setConfirming] = React.useState(false);
+  // 按 movieID 绑定，j/k 换任务时自动复位，不在 effect 里同步 setState。
+  const [confirmingFor, setConfirmingFor] = React.useState<string | null>(null);
+  const confirming = movieID !== null && confirmingFor === movieID;
+  const detail = movieID !== null && detailState?.movieID === movieID ? detailState.data : null;
+  const error = movieID !== null && errorState?.movieID === movieID ? errorState.message : null;
   const closeRef = React.useRef<HTMLButtonElement>(null);
-  const dialogRef = React.useRef<HTMLElement>(null);
+  const dialogRef = React.useRef<HTMLDialogElement>(null);
   const now = useNow();
 
   // 点完重试要重读一次抽屉：版本列表与时间线是重试的产物，得当场看得见。
@@ -2378,16 +2305,22 @@ function TaskDrawer({
   }, []);
 
   React.useEffect(() => {
+    if (!movieID) return;
     let cancelled = false;
     api.task(movieID).then(
       (loaded) => {
         if (!cancelled) {
-          setDetail(loaded);
-          setError(null);
+          setDetailState({ movieID, data: loaded });
+          setErrorState(null);
         }
       },
       (cause: unknown) => {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause));
+        if (!cancelled) {
+          setErrorState({
+            movieID,
+            message: cause instanceof Error ? cause.message : String(cause),
+          });
+        }
       },
     );
     return () => {
@@ -2395,145 +2328,109 @@ function TaskDrawer({
     };
   }, [movieID, reloadKey]);
 
-  // 模态：开时焦点进抽屉，Tab 在内部循环，Esc 关闭；焦点归还在 Panel 那边做。
-  //
-  // 这个 effect 只在挂载时跑一次：onClose 是父组件每次渲染新建的箭头函数，写进
-  // 依赖就会每个 render 重跑一遍（StrictMode 下更会跑两次），把状态搅乱。
-  const onCloseRef = React.useRef(onClose);
-  React.useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
-
-  React.useEffect(() => {
-    const close = () => onCloseRef.current();
-    closeRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        close();
-        return;
-      }
-      if (event.key !== "Tab" || !dialogRef.current) return;
-      const items = focusablesIn(dialogRef.current);
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  const modalHandlers = useModalDialog(dialogRef, movieID !== null, {
+    onDismiss: onClose,
+    canDismiss: () => !confirming,
+    canBackdropDismiss: () => !confirming,
+    onBlockedCancel: () => setConfirmingFor(null),
+    initialFocusRef: closeRef,
+  });
 
   const task = detail?.task;
   const finishedCount = task?.versions.filter((version) => version.status === "finished").length ?? 0;
 
-  // 抽屉 portal 到 body：只有这样外壳才能整块 inert（侧栏、顶栏一起），
-  // 而抽屉自己仍可点、可 Tab。
-  if (typeof document === "undefined") return null;
-
-  return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex justify-end bg-scrim"
-      role="presentation"
-      onClick={confirming ? undefined : onClose}
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="task-drawer-title"
+      {...modalHandlers}
+      className="fixed inset-y-0 right-0 left-auto m-0 hidden h-dvh max-h-none w-full max-w-lg flex-col overflow-hidden border-0 border-l border-border bg-popover p-0 text-popover-foreground shadow-2xl open:flex"
     >
-      <aside
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="task-drawer-title"
-        onClick={(event) => event.stopPropagation()}
-        className="flex h-full w-full max-w-lg flex-col overflow-hidden border-l border-border bg-popover shadow-2xl"
-      >
-        <header className="flex items-start justify-between gap-3 border-b px-4 py-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 id="task-drawer-title" className="font-heading text-lg font-semibold tabular-nums">
-                {task?.number ?? movieID}
-              </h2>
-              {task ? <StateBadge state={task.state} /> : null}
-            </div>
-            <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-              {task?.movie_id ?? movieID}
-            </p>
+      <header className="flex items-start justify-between gap-3 border-b px-4 py-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h1 id="task-drawer-title" className="font-heading text-lg font-semibold tabular-nums">
+              {task?.number ?? movieID ?? ""}
+            </h1>
+            {task ? <StateBadge state={task.state} /> : null}
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {task ? (
-              <span
-                className="hidden text-xs tabular-nums text-muted-foreground sm:inline"
-                title={formatAbsolute(task.updated_at)}
-              >
-                更新 {formatWhen(task.updated_at, now)}
-              </span>
-            ) : null}
-            <button
-              ref={closeRef}
-              type="button"
-              onClick={onClose}
-              aria-label="关闭抽屉"
-              className="grid size-11 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:size-8"
-            >
-              <X className="size-4" aria-hidden />
-            </button>
-          </div>
-        </header>
-
-        <div className="flex-1 space-y-6 overflow-y-auto px-4 py-4">
-          {error ? <Notice tone="bad">读不到任务详情：{error}</Notice> : null}
-          {!detail && !error ? (
-            <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-              <Loader2 className="size-4 animate-spin" aria-hidden />
-              正在读取…
-            </div>
-          ) : null}
-
-          {task ? (
-            <section aria-label="版本列表" className="space-y-2">
-              <h3 className="dense font-medium">版本（{task.versions.length}）</h3>
-              <div className="divide-y">
-                {task.versions.map((version) => (
-                  <VersionCard key={version.infohash} version={version} />
-                ))}
-              </div>
-            </section>
-          ) : null}
-
-          {detail ? (
-            <section aria-label="事件时间线" className="space-y-2">
-              <h3 className="dense font-medium">最近事件</h3>
-              {detail.events.length === 0 ? (
-                <p className="text-xs text-muted-foreground">还没有事件。</p>
-              ) : (
-                <ol className="space-y-3">
-                  {detail.events.map((event) => (
-                    <EventRow key={event.id} event={event} now={now} />
-                  ))}
-                </ol>
-              )}
-            </section>
-          ) : null}
+          <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+            {task?.movie_id ?? movieID ?? ""}
+          </p>
         </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {task ? (
+            <span
+              className="hidden text-xs tabular-nums text-muted-foreground sm:inline"
+              title={formatAbsolute(task.updated_at)}
+            >
+              更新 {formatWhen(task.updated_at, now)}
+            </span>
+          ) : null}
+          <button
+            ref={closeRef}
+            type="button"
+            onClick={onClose}
+            aria-label="关闭抽屉"
+            className="grid size-11 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:size-8"
+          >
+            <X className="size-4" aria-hidden />
+          </button>
+        </div>
+      </header>
 
-        <footer className="space-y-2 border-t px-4 py-3">
-          <DrawerActions
-            movieID={movieID}
-            versionCount={task?.versions.length ?? 0}
-            finishedCount={finishedCount}
-            confirming={confirming}
-            onConfirming={setConfirming}
-            onRetried={reload}
-            onRefresh={onRefresh}
-          />
-        </footer>
-      </aside>
-    </div>,
-    document.body,
+      {movieID ? (
+        <>
+          <div className="flex-1 space-y-6 overflow-y-auto px-4 py-4">
+            {error ? <Notice tone="bad">读不到任务详情：{error}</Notice> : null}
+            {!detail && !error ? (
+              <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" aria-hidden />
+                正在读取…
+              </div>
+            ) : null}
+
+            {task ? (
+              <section aria-label="版本列表" className="space-y-2">
+                <h2 className="dense font-medium">版本（{task.versions.length}）</h2>
+                <div className="divide-y">
+                  {task.versions.map((version) => (
+                    <VersionCard key={version.infohash} version={version} />
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
+            {detail ? (
+              <section aria-label="事件时间线" className="space-y-2">
+                <h2 className="dense font-medium">最近事件</h2>
+                {detail.events.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">还没有事件。</p>
+                ) : (
+                  <ol className="space-y-3">
+                    {detail.events.map((event) => (
+                      <EventRow key={event.id} event={event} now={now} />
+                    ))}
+                  </ol>
+                )}
+              </section>
+            ) : null}
+          </div>
+
+          <footer className="space-y-2 border-t px-4 py-3">
+            <DrawerActions
+              movieID={movieID}
+              versionCount={task?.versions.length ?? 0}
+              finishedCount={finishedCount}
+              confirming={confirming}
+              onConfirming={(next) => setConfirmingFor(next ? movieID : null)}
+              onRetried={reload}
+              onRefresh={onRefresh}
+            />
+          </footer>
+        </>
+      ) : null}
+    </dialog>
   );
 }
 
@@ -2563,18 +2460,7 @@ function DrawerActions({
   const taskRetry = useTaskRetry(onRefresh);
   const notice = taskRetry.notices[movieID];
   const busy = taskRetry.busy.size > 0;
-  const confirmRef = React.useRef<HTMLButtonElement>(null);
   const forceRef = React.useRef<HTMLButtonElement>(null);
-  // 确认条是「刚出现的、需要人读一句再决定」的东西：不接焦点、不进活区，键盘与读屏
-  // 用户就不知道它开了。取消后把焦点还给「强制重刮」，不把人扔回 body。
-  const wantForceFocus = React.useRef(false);
-  React.useEffect(() => {
-    if (confirming) confirmRef.current?.focus();
-    else if (wantForceFocus.current) {
-      wantForceFocus.current = false;
-      forceRef.current?.focus();
-    }
-  }, [confirming]);
 
   const retry = async (force: boolean) => {
     setConfirming(false);
@@ -2601,39 +2487,22 @@ function DrawerActions({
       ) : null}
 
       {confirming ? (
-        <div
-          role="group"
-          aria-label="确认强制重刮"
-          className="space-y-2 rounded-lg border border-status-progress-border bg-status-progress-surface px-3 py-2"
-        >
-          <p className="text-xs leading-relaxed text-status-progress-text">
-            确认把 {finishedCount} 条已入库版本拉回加工开头？重刮会重新取数并重写落盘，原来的取数快照留在任务事件里。
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              ref={confirmRef}
-              className={PANEL_ACTION_SIZE}
-              disabled={busy}
-              onClick={() => void retry(true)}
-            >
-              <RotateCcw
-                className={cn("size-3.5", taskRetry.busy.has(taskRetryKey(movieID, true)) && "animate-spin")}
-                aria-hidden
-              />
-              确认强制重刮
-            </Button>
-            <Button
-              variant="ghost"
-              className={PANEL_ACTION_SIZE}
-              onClick={() => {
-                wantForceFocus.current = true;
-                setConfirming(false);
-              }}
-            >
-              取消
-            </Button>
-          </div>
-        </div>
+        <ConfirmBar
+          label="确认强制重刮"
+          text={`确认把 ${finishedCount} 条已入库版本拉回加工开头？重刮会重新取数并重写落盘，原来的取数快照留在任务事件里。`}
+          confirmLabel="确认强制重刮"
+          busy={busy}
+          actionClassName={PANEL_ACTION_SIZE}
+          confirmIcon={
+            <RotateCcw
+              className={cn("size-3.5", taskRetry.busy.has(taskRetryKey(movieID, true)) && "animate-spin")}
+              aria-hidden
+            />
+          }
+          cancelFocusRef={forceRef}
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => void retry(true)}
+        />
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -2681,24 +2550,24 @@ function VersionCard({ version }: { version: TaskVersion }) {
             {shortHash(version.infohash)}
           </span>
         </div>
-        <Badge variant="outline" className={cn("h-5 shrink-0", versionState(version.status).className)}>
+        <Badge variant="outline" className={cn("shrink-0", versionState(version.status).className)}>
           {versionState(version.status).label}
         </Badge>
       </div>
       <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
         {version.attempts > 1 ? <span>尝试 {version.attempts} 次</span> : null}
         {version.add_pending ? (
-          <Badge variant="outline" className="h-5 border-status-progress-border font-normal text-status-progress-text">
+          <Badge variant="outline" className="border-status-progress-border font-normal text-status-progress-text">
             待加种
           </Badge>
         ) : null}
         {version.list_removal_pending ? (
-          <Badge variant="outline" className="h-5 font-normal text-muted-foreground">
+          <Badge variant="outline" className="font-normal text-muted-foreground">
             待删清单项
           </Badge>
         ) : null}
         {version.force_rescrape ? (
-          <Badge variant="outline" className="h-5 border-status-progress-border font-normal text-status-progress-text">
+          <Badge variant="outline" className="border-status-progress-border font-normal text-status-progress-text">
             待强制重刮
           </Badge>
         ) : null}
@@ -2814,22 +2683,26 @@ function eventKindLabel(kind: TaskEvent["kind"]): string {
  * 完整词表在仓内的 GLOSSARY.md，末尾留一行指过去，不在这里复制一份。
  *
  * 键表只在精确指针上列：手机没有键盘，列出来只是噪声；术语段两个尺寸都给。
- * 模式复用抽屉：portal 到 body、role=dialog、Esc 关闭、Tab 在内部循环、
- * 开着时外壳（与抽屉）inert。全站唯一不带阴影的浮层——阴影属于抽屉，这是卡片。
+ * 模式复用抽屉的原生 `<dialog>.showModal()`（顶层渲染、Esc、Tab 约束与焦点归还）。
+ * 全站唯一不带阴影的浮层——阴影属于抽屉，这是卡片。
  */
 export function ShortcutsHelp({
+  open,
   onClose,
-  closeRef,
-  dialogRef,
   variant = "panel",
 }: {
+  open: boolean;
   onClose: () => void;
-  closeRef: React.RefObject<HTMLButtonElement | null>;
-  dialogRef: React.RefObject<HTMLElement | null>;
   /** panel＝快捷键 + 面板术语；wizard＝只讲向导自己那几个词（向导里没有 / r j k 可用）。 */
   variant?: "panel" | "wizard";
 }) {
-  if (typeof document === "undefined") return null;
+  const closeRef = React.useRef<HTMLButtonElement>(null);
+  const dialogRef = React.useRef<HTMLDialogElement>(null);
+  const modalHandlers = useModalDialog(dialogRef, open, {
+    onDismiss: onClose,
+    initialFocusRef: closeRef,
+  });
+
   const glossaryOnly = variant === "wizard";
   const entries = glossaryOnly ? WIZARD_CONFUSABLES : CONFUSABLES;
   // 与 keydown 的门同一判据：能按键盘才列键盘。
@@ -2844,97 +2717,88 @@ export function ShortcutsHelp({
     ["?", "打开 / 关闭本帮助"],
     ["Esc", "关闭抽屉或本帮助"],
   ];
-  return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-scrim p-4"
-      role="presentation"
-      onClick={onClose}
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="shortcuts-title"
+      {...modalHandlers}
+      className="m-auto hidden max-h-[85dvh] w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-xl border-0 bg-card p-5 text-card-foreground ring-1 ring-foreground/10 open:block"
     >
-      <section
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="shortcuts-title"
-        onClick={(event) => event.stopPropagation()}
-        className="max-h-[85dvh] w-full max-w-sm overflow-y-auto rounded-xl bg-card p-5 ring-1 ring-foreground/10"
-      >
-        <div className="flex items-center justify-between gap-3">
-          <h2 id="shortcuts-title" className="font-heading text-base font-medium">
-            {glossaryOnly ? "术语" : "快捷键与术语"}
+      <div className="flex items-center justify-between gap-3">
+        <h1 id="shortcuts-title" className="font-heading text-base font-medium">
+          {glossaryOnly ? "术语" : "快捷键与术语"}
+        </h1>
+        <button
+          ref={closeRef}
+          type="button"
+          onClick={onClose}
+          aria-label="关闭帮助"
+          className="grid size-11 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:size-8"
+        >
+          <X className="size-4" aria-hidden />
+        </button>
+      </div>
+
+      {precisePointer && !glossaryOnly ? (
+        <section aria-labelledby="help-shortcuts" className="mt-4">
+          <h2 id="help-shortcuts" className="text-xs font-medium text-muted-foreground">
+            快捷键
           </h2>
-          <button
-            ref={closeRef}
-            type="button"
-            onClick={onClose}
-            aria-label="关闭帮助"
-            className="grid size-8 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-          >
-            <X className="size-4" aria-hidden />
-          </button>
-        </div>
+          <dl className="mt-2 space-y-1.5">
+            {rows.map(([keys, desc]) => (
+              <div key={keys} className="flex items-baseline justify-between gap-4">
+                <dt className="font-mono text-xs text-foreground">{keys}</dt>
+                <dd className="dense text-right text-muted-foreground">{desc}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="mt-2 text-xs text-muted-foreground">输入框里打字时快捷键不生效。</p>
+        </section>
+      ) : null}
 
-        {precisePointer && !glossaryOnly ? (
-          <section aria-labelledby="help-shortcuts" className="mt-4">
-            <h3 id="help-shortcuts" className="text-xs font-medium text-muted-foreground">
-              快捷键
-            </h3>
-            <dl className="mt-2 space-y-1.5">
-              {rows.map(([keys, desc]) => (
-                <div key={keys} className="flex items-baseline justify-between gap-4">
-                  <dt className="font-mono text-xs text-foreground">{keys}</dt>
-                  <dd className="dense text-right text-muted-foreground">{desc}</dd>
-                </div>
-              ))}
-            </dl>
-            <p className="mt-2 text-xs text-muted-foreground">输入框里打字时快捷键不生效。</p>
-          </section>
-        ) : null}
-
-        {glossaryOnly ? null : (
-          <section aria-labelledby="help-status" className="mt-4">
-            <h3 id="help-status" className="text-xs font-medium text-muted-foreground">
-              状态
-            </h3>
-            <dl className="mt-2 space-y-2.5">
-              {STATUS_ORDER.map((state) => (
-                <div key={state}>
-                  <dt>
-                    <Badge
-                      variant="outline"
-                      className={cn("font-normal", TASK_STATE_LOOK[state].className)}
-                    >
-                      {STATUS_NAMES[state]}
-                    </Badge>
-                  </dt>
-                  <dd className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                    {STATUS_NOTES[state]}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </section>
-        )}
-
-        <section aria-labelledby="help-confusables" className="mt-4">
-          <h3 id="help-confusables" className="text-xs font-medium text-muted-foreground">
-            容易混的
-          </h3>
+      {glossaryOnly ? null : (
+        <section aria-labelledby="help-status" className="mt-4">
+          <h2 id="help-status" className="text-xs font-medium text-muted-foreground">
+            状态
+          </h2>
           <dl className="mt-2 space-y-2.5">
-            {entries.map((entry) => (
-              <div key={entry.term}>
-                <dt className="dense font-medium">{entry.term}</dt>
-                <dd className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                  {entry.note}
+            {STATUS_ORDER.map((state) => (
+              <div key={state}>
+                <dt>
+                  <Badge
+                    variant="outline"
+                    className={cn("font-normal", TASK_STATE_LOOK[state].className)}
+                  >
+                    {STATUS_NAMES[state]}
+                  </Badge>
+                </dt>
+                <dd className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  {STATUS_NOTES[state]}
                 </dd>
               </div>
             ))}
           </dl>
         </section>
+      )}
 
-        <p className="mt-4 text-xs text-muted-foreground">完整词表在仓库的 GLOSSARY.md。</p>
+      <section aria-labelledby="help-confusables" className="mt-4">
+        <h2 id="help-confusables" className="text-xs font-medium text-muted-foreground">
+          容易混的
+        </h2>
+        <dl className="mt-2 space-y-2.5">
+          {entries.map((entry) => (
+            <div key={entry.term}>
+              <dt className="dense font-medium">{entry.term}</dt>
+              <dd className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                {entry.note}
+              </dd>
+            </div>
+          ))}
+        </dl>
       </section>
-    </div>,
-    document.body,
+
+      <p className="mt-4 text-xs text-muted-foreground">完整词表在仓库的 GLOSSARY.md。</p>
+    </dialog>
   );
 }
 
@@ -3012,53 +2876,15 @@ function RegisterDialog({
   const [url, setUrl] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
-  const dialogRef = React.useRef<HTMLDivElement>(null);
+  const dialogRef = React.useRef<HTMLDialogElement>(null);
   const firstFieldRef = React.useRef<HTMLInputElement>(null);
 
-  // onClose 是父组件每次渲染新建的箭头函数，写进 effect 依赖会每个 render 重跑
-  // （StrictMode 下两次），把焦点归还搅乱——与抽屉同一只 ref 把手。
-  const onCloseRef = React.useRef(onClose);
-  React.useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
-
-  // 模态：开时外壳 inert、焦点进第一格，Esc 关、Tab 在内部循环，关时还焦点。
-  React.useEffect(() => {
-    if (!open) return;
-    const releaseShell = holdShellInert();
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    firstFieldRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      if (event.key !== "Tab" || !dialogRef.current) return;
-      const items = focusablesIn(dialogRef.current);
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      releaseShell();
-      document.body.style.overflow = previousOverflow;
-      if (trigger?.isConnected) trigger.focus();
-    };
-  }, [open]);
-
-  if (!open || typeof document === "undefined") return null;
+  const modalHandlers = useModalDialog(dialogRef, open, {
+    onDismiss: onClose,
+    canDismiss: () => !busy,
+    canBackdropDismiss: () => !busy,
+    initialFocusRef: firstFieldRef,
+  });
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -3076,7 +2902,7 @@ function RegisterDialog({
       onReceipt(registerReceipt(result));
       setMagnet("");
       setUrl("");
-      onCloseRef.current();
+      onClose();
       await onRefresh();
     } catch (cause: unknown) {
       // 错误文案来自端点的 zh-CN 信封（番号撞车、门禁、贴错链接），直译即可；
@@ -3087,75 +2913,71 @@ function RegisterDialog({
     }
   };
 
-  return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-scrim p-4"
-      role="presentation"
-      onClick={() => onCloseRef.current()}
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="register-dialog-title"
+      {...modalHandlers}
+      className="m-auto hidden w-[calc(100%-2rem)] max-w-md overflow-hidden rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-2xl open:block"
     >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="register-dialog-title"
-        onClick={(event) => event.stopPropagation()}
-        className="w-full max-w-md overflow-hidden rounded-xl border bg-popover shadow-2xl"
-      >
-        <form onSubmit={(event) => void submit(event)} className="flex flex-col gap-4 p-4">
-          <div>
-            <h2 id="register-dialog-title" className="font-heading text-lg font-semibold">
-              手工登记
-            </h2>
-            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-              贴磁力链接与 JavDB 链接，直接交给流水线；番号从链接详情里取，不用填。
-            </p>
-          </div>
+      <form onSubmit={(event) => void submit(event)} className="flex flex-col gap-4 p-4">
+        <div>
+          <h1 id="register-dialog-title" className="font-heading text-lg font-semibold">
+            手工登记
+          </h1>
+          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+            贴磁力链接与 JavDB 链接，直接交给流水线；番号从链接详情里取，不用填。
+          </p>
+        </div>
 
-          <div className="flex flex-col gap-3">
-            <Field id="register-magnet" label="磁力链接">
-              <TextInput
-                id="register-magnet"
-                ref={firstFieldRef}
-                value={magnet}
-                onChange={(event) => setMagnet(event.target.value)}
-                placeholder="magnet:?xt=urn:btih:…"
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono text-xs"
-              />
-            </Field>
-            <Field id="register-url" label="JavDB 链接" hint="网页地址或裸 id 都行">
-              <TextInput
-                id="register-url"
-                value={url}
-                onChange={(event) => setUrl(event.target.value)}
-                placeholder="https://javdb.com/v/…"
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono text-xs"
-              />
-            </Field>
-          </div>
+        <div className="flex flex-col gap-3">
+          <Field id="register-magnet" label="磁力链接">
+            <TextInput
+              id="register-magnet"
+              ref={firstFieldRef}
+              value={magnet}
+              onChange={(event) => setMagnet(event.target.value)}
+              placeholder="magnet:?xt=urn:btih:…"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              className="font-mono text-xs"
+            />
+          </Field>
+          <Field id="register-url" label="JavDB 链接" hint="网页地址或裸 id 都行">
+            <TextInput
+              id="register-url"
+              aria-describedby="register-url-hint"
+              value={url}
+              onChange={(event) => setUrl(event.target.value)}
+              placeholder="https://javdb.com/v/…"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              className="font-mono text-xs"
+            />
+          </Field>
+        </div>
 
-          {error ? (
-            <Notice tone="bad" onClose={() => setError(null)}>
-              {error}
-            </Notice>
-          ) : null}
+        {error ? (
+          <Notice tone="bad" onClose={() => setError(null)}>
+            {error}
+          </Notice>
+        ) : null}
 
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" className={PANEL_ACTION_SIZE} onClick={() => onCloseRef.current()}>
-              取消
-            </Button>
-            <Button type="submit" className={PANEL_ACTION_SIZE} disabled={busy}>
-              {busy ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : null}
-              {busy ? "登记中…" : "登记"}
-            </Button>
-          </div>
-        </form>
-      </div>
-    </div>,
-    document.body,
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" className={PANEL_ACTION_SIZE} disabled={busy} onClick={onClose}>
+            取消
+          </Button>
+          <Button type="submit" className={PANEL_ACTION_SIZE} disabled={busy}>
+            {busy ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : null}
+            {busy ? "登记中…" : "登记"}
+          </Button>
+        </div>
+      </form>
+    </dialog>
   );
 }
 

@@ -110,7 +110,7 @@ export function ThemeToggle({ className, touch = false }: { className?: string; 
       aria-label="界面配色"
       className={cn(
         "grid grid-cols-3 gap-0.5 rounded-lg bg-card p-1 ring-1 ring-foreground/10",
-        touch ? "text-[13px]" : "h-7 p-0.5 text-xs",
+        touch ? "text-[13px]" : "min-h-7 p-0.5 text-xs",
         className,
       )}
     >
@@ -132,9 +132,9 @@ export function ThemeToggle({ className, touch = false }: { className?: string; 
             title={title}
             onClick={() => pin(option.value)}
             className={cn(
-              "flex h-full items-center justify-center whitespace-nowrap rounded-md px-1.5 font-medium transition-colors",
+              "flex min-h-full items-center justify-center whitespace-nowrap rounded-md px-1.5 py-0.5 font-medium transition-colors",
               "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-              touch && "h-11",
+              touch && "min-h-11 py-1.5",
               active ? "bg-secondary text-secondary-foreground" : "text-muted-foreground hover:text-foreground",
             )}
           >

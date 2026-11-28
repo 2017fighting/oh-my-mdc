@@ -8,6 +8,7 @@ import { Button } from "~/components/ui/button";
 import { Card } from "~/components/ui/card";
 import { Separator } from "~/components/ui/separator";
 import { ShortcutsHelp } from "~/components/panel";
+import { ROW_ACTION_SIZE } from "~/components/row-action";
 import {
   Field,
   StatusLine,
@@ -28,7 +29,6 @@ import {
   type SectionState,
 } from "~/lib/api";
 import { clearDrafts, draftFor, setFields, type Drafts } from "~/lib/draft";
-import { focusablesIn, holdShellInert } from "~/lib/modal";
 import { dirtyKeys } from "~/lib/stepform";
 import { formatInterval } from "~/lib/time";
 
@@ -256,8 +256,8 @@ export function isToolSection(value: string | undefined): value is ToolSection {
 }
 
 
-/** 动作行里的按钮：手机上 44px 热区，md 起回到 28px 的紧凑高度（DESIGN 的拇指规则）。 */
-const ACTION = "h-11 px-3 text-[0.8125rem] md:h-7 md:px-2.5 md:text-xs";
+/** 动作行里的按钮共用全局 ROW_ACTION_SIZE（md 以下 44px、md 起 28px，min-h 允许缩放不裁切）。 */
+const ACTION = ROW_ACTION_SIZE;
 
 /**
  * Wizard 是集成设置的八节（规格 §8.1）：一屏一节，一步一张表。
@@ -782,11 +782,11 @@ export function Wizard({
         </div>
       </div>
 
-      {helpOpen ? (
-        <WizardHelp
-          onClose={() => setHelpOpen(false)}
-        />
-      ) : null}
+      <ShortcutsHelp
+        open={helpOpen}
+        onClose={() => setHelpOpen(false)}
+        variant="wizard"
+      />
     </div>
   );
 }
@@ -850,9 +850,12 @@ export function SettingsRail({
             </li>
           );
         })}
-        <li className="pt-2 text-xs text-muted-foreground" aria-hidden>
-          维护
-        </li>
+      </ol>
+
+      <p className="hidden pt-2 text-xs text-muted-foreground lg:block" aria-hidden="true">
+        维护
+      </p>
+      <ul className="hidden space-y-1 lg:block" aria-label="维护">
         {TOOL_SECTIONS.map((tool) => {
           const current = tool.section === activeSection;
           return (
@@ -874,7 +877,7 @@ export function SettingsRail({
             </li>
           );
         })}
-      </ol>
+      </ul>
     </>
   );
 }
@@ -1018,6 +1021,10 @@ function FieldRow({
   const masked = section.data[field.key];
   const placeholder = secret ? maskedValue(masked, field.placeholder) : field.placeholder;
 
+  const describedBy = [field.hint ? `${id}-hint` : null, error ? `${id}-error` : null]
+    .filter(Boolean)
+    .join(" ") || undefined;
+
   return (
     <Field
       id={id}
@@ -1028,16 +1035,16 @@ function FieldRow({
     >
       <TextInput
         id={id}
-        aria-describedby={field.hint ? `${id}-hint` : undefined}
+        aria-describedby={describedBy}
         aria-invalid={error ? true : undefined}
         mono={field.mono}
-        type={secret ? "password" : numeric ? "number" : "text"}
+        type={secret ? "password" : "text"}
         inputMode={numeric ? "numeric" : undefined}
-        min={field.min}
-        max={field.max}
-        step={numeric ? 1 : undefined}
         placeholder={placeholder}
         autoComplete={secret ? "new-password" : "off"}
+        autoCorrect={secret || field.mono || numeric ? "off" : undefined}
+        autoCapitalize={secret || field.mono || numeric ? "none" : undefined}
+        spellCheck={secret || field.mono || numeric ? false : undefined}
         value={String(value ?? "")}
         onChange={(event) => onChange(event.target.value)}
         className={secret ? "placeholder:font-mono" : undefined}
@@ -1114,7 +1121,7 @@ function GateStrip({
       {first && first.section !== currentSection ? (
         <Link
           to={`/settings/${first.section}`}
-          className="shrink-0 rounded-sm text-xs text-foreground underline underline-offset-4 hover:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          className="inline-flex min-h-11 shrink-0 items-center rounded-sm text-xs text-foreground underline underline-offset-4 hover:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:min-h-0"
         >
           去 {sectionTitle(first.section)}
         </Link>
@@ -1235,59 +1242,6 @@ function CheckLine({ item }: { item: Requirement }) {
       </Link>
     </li>
   );
-}
-
-/**
- * WizardHelp 是向导的术语浮层：复用抽屉/帮助那套模态（portal 到 body、外壳 inert、
- * Tab 循环、Esc、焦点归还），内容换成向导自己的四个词。
- *
- * 面板上的 `?` 以前在向导里打不开（入口挂在「面板且已初始化」上），于是第一次跑
- * 向导的人恰好是最需要词表的那一个，却唯独拿不到它。
- */
-function WizardHelp({ onClose }: { onClose: () => void }) {
-  const closeRef = React.useRef<HTMLButtonElement>(null);
-  const dialogRef = React.useRef<HTMLElement>(null);
-  const returnRef = React.useRef<HTMLElement | null>(null);
-
-  React.useEffect(() => {
-    returnRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const releaseShell = holdShellInert();
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    closeRef.current?.focus();
-
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-        return;
-      }
-      if (event.key !== "Tab" || !dialogRef.current) return;
-      const items = focusablesIn(dialogRef.current);
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      document.body.style.overflow = previousOverflow;
-      releaseShell();
-      const back = returnRef.current;
-      returnRef.current = null;
-      if (back?.isConnected) back.focus();
-    };
-  }, [onClose]);
-
-  return <ShortcutsHelp onClose={onClose} closeRef={closeRef} dialogRef={dialogRef} variant="wizard" />;
 }
 
 /* -------------------------------- helpers --------------------------------- */
@@ -1721,8 +1675,11 @@ function AutorunLine({
         {value.length > 40 ? <span className="shrink-0 md:hidden">长命令可左右滑动</span> : null}
       </div>
       <pre
+        tabIndex={0}
+        role="region"
+        aria-label={`${label}命令`}
         className={cn(
-          "overflow-x-auto rounded-md border px-2.5 py-1.5 font-mono text-xs leading-relaxed whitespace-pre",
+          "overflow-x-auto rounded-md border px-2.5 py-1.5 font-mono text-xs leading-relaxed whitespace-pre focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
           highlight ? "border-status-done-border bg-status-done-surface" : "bg-background",
         )}
       >

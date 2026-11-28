@@ -7,11 +7,9 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Separator } from "~/components/ui/separator";
 import { Notice } from "~/components/form";
-import { Panel, isTaskState, loopLines, useNow, type PanelQuery } from "~/components/panel";
+import { BackToTop, Panel, isTaskState, loopLines, useNow, type PanelQuery } from "~/components/panel";
 import { ROW_ACTION_SIZE, PANEL_ACTION_SIZE } from "~/components/row-action";
 import { ThemeToggle } from "~/components/theme";
-import { BackfillSection } from "~/components/backfill";
-import { ActressImportSection, ActressesSection } from "~/components/subscriptions";
 import { attentionRowCount } from "~/lib/attention";
 import {
   SECTION_ORDER,
@@ -33,6 +31,7 @@ import {
   type SectionName,
   type SideEffect,
   type SubscriptionList,
+  type TaskList,
   type TaskRow,
 } from "~/lib/api";
 
@@ -46,6 +45,16 @@ import {
  * 门禁判据来自 GET /api/config 的 initialized，跟前端本地状态无关：
  * 主线三件套被删掉，下一次刷新就回到向导。
  */
+
+const BackfillSection = React.lazy(() =>
+  import("~/components/backfill").then((m) => ({ default: m.BackfillSection })),
+);
+const ActressesSection = React.lazy(() =>
+  import("~/components/subscriptions").then((m) => ({ default: m.ActressesSection })),
+);
+const ActressImportSection = React.lazy(() =>
+  import("~/components/subscriptions").then((m) => ({ default: m.ActressImportSection })),
+);
 
 export function meta() {
   return [
@@ -74,7 +83,7 @@ export default function Home() {
   const [loadedAt, setLoadedAt] = React.useState<number | null>(null);
   // 侧栏与手机统计行都要相对时间，而它们挂在外壳上（不是 Panel 里）。
   const now = useNow();
-  // 帮助浮层由外壳持有：侧栏那颗入口在 aside 里，浮层本身 portal 到 body（Panel 里渲染），
+  // 帮助浮层由外壳持有：侧栏那颗入口在 aside 里，浮层本体由原生 `<dialog>` 在 Panel 里渲染，
   // 两边都得够得着同一份开关。
   //
   // 开关存的是「开着时的地址」而不是布尔：换视图地址就变，浮层自然收起，不需要一个
@@ -102,60 +111,112 @@ export default function Home() {
     [setParams],
   );
 
-  const apply = React.useCallback((loaded: Dashboard) => {
+  const applyShell = React.useCallback((loaded: CoreShellData) => {
     setSnapshot(loaded.config);
     setOverview(loaded.overview);
-    setTasks(loaded.tasks);
-    setTotal(loaded.total);
     setAttention(loaded.attention);
     setSideEffects(loaded.sideEffects);
-    setBackfill(loaded.backfill);
-    setSubscriptions(loaded.subscriptions);
-    setPageSize(loaded.pageSize);
     setLoadError(null);
     setLoadedAt(Date.now());
   }, []);
 
-  // 首次进入、翻页、改筛选时拉一次；保存/测试/刷新按钮另有各自的入口。
-  //
-  // 这里必须用 try/catch 包住 apply：以前是 `.then(loaded => apply(loaded), onError)`，
-  // 而 onError 只接**请求**的失败，接不住 apply 自己抛的错（回包形状不对时）。
-  // 后果是 snapshot 与 loadError 都停在 null，页面永远“正在读取设置…”。
+  const applyMaintenance = React.useCallback((loaded: MaintenanceSummaryData) => {
+    setBackfill(loaded.backfill);
+    setSubscriptions(loaded.subscriptions);
+  }, []);
+
+  const applyTasks = React.useCallback((taskList: TaskList) => {
+    setTasks(taskList.tasks);
+    setTotal(taskList.total);
+    setPageSize(taskList.page_size);
+  }, []);
+
+  // 外壳与「需要人工/循环」在挂载、显式刷新、从设置回面板与自动复读时拉取；
+  // 维护摘要（含扫盘 /api/backfill/scan）只走挂载、显式刷新与从设置返回，不跟自动复读每轮扫盘；
+  // 翻页、筛选、搜番号只走下方 tasks effect。
   React.useEffect(() => {
     let cancelled = false;
-    void (async () => {
-      try {
-        const loaded = await fetchDashboard(query);
-        if (!cancelled) apply(loaded);
-      } catch (error: unknown) {
+    void Promise.all([fetchCoreShellData(), fetchMaintenanceSummary()])
+      .then(([core, maintenance]) => {
+        if (cancelled) return;
+        applyShell(core);
+        applyMaintenance(maintenance);
+      })
+      .catch((error: unknown) => {
         if (!cancelled) setLoadError(error);
-      }
-    })();
+      });
     return () => {
       cancelled = true;
     };
+  }, [applyShell, applyMaintenance]);
+
+  // 任务表随 queryKey 单独拉取，并用 AbortController 取消在途旧请求。
+  React.useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const taskList = await api.tasks(
+          {
+            page: query.page,
+            q: query.q || undefined,
+            state: query.state || undefined,
+          },
+          { signal: controller.signal },
+        );
+        if (!controller.signal.aborted) {
+          applyTasks(taskList);
+          setLoadError(null);
+        }
+      } catch (error: unknown) {
+        if (controller.signal.aborted || isAbortError(error)) return;
+        setLoadError(error);
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
     // query 每次渲染都是新对象，用它的三要素当键。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apply, queryKey]);
+  }, [applyTasks, queryKey]);
+
+  const refreshWithOptions = React.useCallback(
+    async (includeMaintenance: boolean): Promise<ConfigSnapshot | null> => {
+      try {
+        const [core, taskList, maintenance] = await Promise.all([
+          fetchCoreShellData(),
+          api.tasks({
+            page: query.page,
+            q: query.q || undefined,
+            state: query.state || undefined,
+          }),
+          includeMaintenance ? fetchMaintenanceSummary() : Promise.resolve(null),
+        ]);
+        applyShell(core);
+        applyTasks(taskList);
+        if (maintenance) applyMaintenance(maintenance);
+        return core.config;
+      } catch (error) {
+        setLoadError(error);
+        return null;
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [applyShell, applyTasks, applyMaintenance, queryKey],
+  );
 
   // 返回刷新后的快照：向导要靠它判断门禁（「完成初始化」按下去之后到底齐了没有）。
   // 读不到就返回 null，界面据此说「已保存但没读回来」，而不是假装成功。
-  const refresh = React.useCallback(async (): Promise<ConfigSnapshot | null> => {
-    try {
-      const loaded = await fetchDashboard(query);
-      apply(loaded);
-      return loaded.config;
-    } catch (error) {
-      setLoadError(error);
-      return null;
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apply, queryKey]);
+  const refresh = React.useCallback(() => refreshWithOptions(true), [refreshWithOptions]);
 
   // 面板与抽屉只关心「刷完了没有」：把返回值吞掉，别让它们跟着向导的契约走。
   const refreshOnly = React.useCallback(async () => {
-    await refresh();
-  }, [refresh]);
+    await refreshWithOptions(true);
+  }, [refreshWithOptions]);
+
+  // 自动复读跳过 /api/backfill/scan，避免面板静置在后台时周期性触发服务端目录扫描。
+  const autoRefreshOnly = React.useCallback(async () => {
+    await refreshWithOptions(false);
+  }, [refreshWithOptions]);
 
   // 页号越界（删掉了最后一页的全部任务、或筛选后总数变少）时退到最后一页，
   // 不让空页把人留在空白表格上。
@@ -234,9 +295,31 @@ export default function Home() {
   // 那个数是全页的标题，也是「刚才那一按成了没有」最直接的答案：由它自己开口。
   // 以前被播报的是卡片里那句 13px 构成，数反而静默。
   const announced = useAnnouncement(title, snapshot !== null);
+  const hasBackToTop =
+    snapshot !== null && (view === "panel" || tool === "backfill" || tool === "actress-import");
+
+  // 多标签页并行时让每条路由有自己的标题（accessibility 指南：SPA 切视图同步文档标题）。
+  React.useEffect(() => {
+    const toolTitle =
+      tool === "backfill"
+        ? "补录目录"
+        : tool === "actresses"
+          ? "女优订阅"
+          : tool === "actress-import"
+            ? "从 App 收藏导入"
+            : null;
+    const head = toolTitle ? `${toolTitle} · 集成设置` : title;
+    document.title = head ? `${head} · oh-my-mdc` : "oh-my-mdc";
+  }, [title, tool]);
 
   return (
-    <div id="app-shell" className="mx-auto flex min-h-screen w-full max-w-6xl gap-6 p-6 text-foreground">
+    <div
+      id="app-shell"
+      className={cn(
+        "mx-auto flex min-h-screen w-full max-w-6xl gap-6 p-6 text-foreground",
+        hasBackToTop && "pb-20",
+      )}
+    >
       <aside className="hidden w-52 shrink-0 md:flex">
         {/* 内层粘住、外层只占位：滚过第一屏之后导航与心跳还在，左栏不会变成一片白。 */}
         <div className="sticky top-6 flex h-[calc(100dvh-3rem)] w-full flex-col gap-6">
@@ -410,6 +493,7 @@ export default function Home() {
               onHelpOpen={setHelpOpen}
               onQuery={writeQuery}
               onRefresh={refreshOnly}
+              onAutoRefresh={autoRefreshOnly}
             />
           ) : tool ? (
             <MaintenanceSection tool={tool} snapshot={snapshot} />
@@ -435,6 +519,7 @@ export default function Home() {
           </div>
         )}
       </main>
+      {hasBackToTop ? <BackToTop /> : null}
     </div>
   );
 }
@@ -556,15 +641,36 @@ function MaintenanceSection({
   tool: ToolSection;
   snapshot: ConfigSnapshot;
 }) {
+  const containerRef = React.useRef<HTMLDivElement>(null);
+  const enteredTool = React.useRef(tool);
+  React.useEffect(() => {
+    if (enteredTool.current === tool) return;
+    enteredTool.current = tool;
+    const frame = window.requestAnimationFrame(() => {
+      const heading = containerRef.current?.querySelector<HTMLElement>("h2");
+      (heading ?? containerRef.current)?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [tool]);
+
   return (
     <div className="mx-auto grid max-w-5xl gap-6 lg:grid-cols-[230px_1fr]">
       <SettingsRail activeSection={tool} snapshot={snapshot} />
-      <div className="min-w-0 space-y-4">
-        {tool === "backfill" ? <BackfillSection /> : null}
-        {tool === "actresses" ? <ActressesSection /> : null}
-        {tool === "actress-import" ? (
-          <ActressImportSection javdbConfigured={snapshot.sections.javdb.configured} />
-        ) : null}
+      <div ref={containerRef} tabIndex={-1} className="min-w-0 space-y-4 outline-none">
+        <React.Suspense
+          fallback={
+            <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" aria-hidden />
+              正在读取…
+            </div>
+          }
+        >
+          {tool === "backfill" ? <BackfillSection /> : null}
+          {tool === "actresses" ? <ActressesSection /> : null}
+          {tool === "actress-import" ? (
+            <ActressImportSection javdbConfigured={snapshot.sections.javdb.configured} />
+          ) : null}
+        </React.Suspense>
       </div>
     </div>
   );
@@ -664,46 +770,47 @@ function MobileNavItem({
   );
 }
 
-/** Dashboard 是一次面板读取的全部输入（设置、概览、任务、「需要人工」区、副作用队列、订阅、分页）。 */
-type Dashboard = {
+/** CoreShellData 是外壳与面板高频刷新所需的核心读取（不含扫盘维护摘要）。 */
+type CoreShellData = {
   config: ConfigSnapshot;
   overview: Overview;
-  tasks: TaskRow[];
-  total: number;
   attention: Attention;
   sideEffects: SideEffect[];
-  backfill: BackfillScan | null;
-  subscriptions: SubscriptionList | null;
-  page: number;
-  pageSize: number;
 };
 
-async function fetchDashboard(query: PanelQuery): Promise<Dashboard> {
-  const [config, overview, taskList, attention, sideEffects, backfill, subscriptions] =
-    await Promise.all([
-      api.config(),
-      api.overview(),
-      api.tasks({ page: query.page, q: query.q || undefined, state: query.state || undefined }),
-      api.attention(),
-      api.sideEffects(),
-      // 补录扫描是面板的一节，但它挂了不该拖死整页：读不到就当没有未补录目录，
-      // 卡片整体不渲染（门禁未开也会走到这里：未初始化的面板根本不渲染 Panel）。
-      api.backfillScan().catch(() => null),
-      // 订阅区同理：读不到就不渲染，而不是画一张「一位女优都没订阅」的空卡。
-      api.subscriptions().catch(() => null),
-    ]);
+type MaintenanceSummaryData = {
+  backfill: BackfillScan | null;
+  subscriptions: SubscriptionList | null;
+};
+
+async function fetchCoreShellData(): Promise<CoreShellData> {
+  const [config, overview, attention, sideEffects] = await Promise.all([
+    api.config(),
+    api.overview(),
+    api.attention(),
+    api.sideEffects(),
+  ]);
   return {
     config,
     overview,
-    tasks: taskList.tasks,
-    total: taskList.total,
     attention,
     sideEffects: sideEffects.side_effects,
-    backfill,
-    subscriptions,
-    page: taskList.page,
-    pageSize: taskList.page_size,
   };
+}
+
+async function fetchMaintenanceSummary(): Promise<MaintenanceSummaryData> {
+  const [backfill, subscriptions] = await Promise.all([
+    // 补录扫描是面板的一节，但它挂了不该拖死整页：读不到就当没有未补录目录，
+    // 卡片整体不渲染（门禁未开也会走到这里：未初始化的面板根本不渲染 Panel）。
+    api.backfillScan().catch(() => null),
+    // 订阅区同理：读不到就不渲染，而不是画一张「一位女优都没订阅」的空卡。
+    api.subscriptions().catch(() => null),
+  ]);
+  return { backfill, subscriptions };
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
 }
 
 /**

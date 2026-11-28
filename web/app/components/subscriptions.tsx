@@ -91,7 +91,7 @@ export function ActressesSection() {
     <Card role="region" aria-labelledby="subscriptions-heading" className="overflow-visible">
       <CardHeader>
         <div>
-          <CardTitle as="h2" id="subscriptions-heading">
+          <CardTitle as="h2" id="subscriptions-heading" tabIndex={-1} className="outline-none">
             女优订阅
           </CardTitle>
           <CardDescription className="mt-1 text-xs leading-relaxed">
@@ -309,7 +309,7 @@ function SubscriptionRow({
                 inputMode="numeric"
                 placeholder="30"
                 title="往回拨多少天（落点已被起追日盖住时会被拒）"
-                className="h-11 text-center tabular-nums md:h-7 md:text-xs"
+                className="min-h-11 py-1.5 text-center tabular-nums md:min-h-7 md:py-0.5 md:text-xs"
               />
             </div>
             <RowAction type="submit" disabled={busy !== null || days === null}>
@@ -524,6 +524,9 @@ function SubscribeForm({ actions }: { actions: SubscriptionActions }) {
           placeholder="EvkJ 或 https://javdb.com/actors/EvkJ"
           mono
           autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="none"
+          spellCheck={false}
         />
       </div>
       <RowAction type="submit" disabled={!body || busy}>
@@ -678,13 +681,14 @@ export function ActressImportSection({ javdbConfigured }: { javdbConfigured: boo
   };
 
   // 首读期间 list 是 null：别让「正在读」被说成「名单是空的」。
-  const busy = loading || importing;
+  const initialLoading = javdbConfigured && list === null && error === null;
+  const busy = loading || initialLoading || importing;
 
   if (!javdbConfigured) {
     return (
       <Card role="region" aria-labelledby="actress-import-heading">
         <CardHeader>
-          <CardTitle as="h2" id="actress-import-heading">
+          <CardTitle as="h2" id="actress-import-heading" tabIndex={-1} className="outline-none">
             从 App 收藏导入
           </CardTitle>
         </CardHeader>
@@ -709,7 +713,7 @@ export function ActressImportSection({ javdbConfigured }: { javdbConfigured: boo
     >
       <CardHeader>
         <div>
-          <CardTitle as="h2" id="actress-import-heading">
+          <CardTitle as="h2" id="actress-import-heading" tabIndex={-1} className="outline-none">
             从 App 收藏导入
           </CardTitle>
           <CardDescription className="mt-1 text-xs leading-relaxed">
@@ -717,8 +721,8 @@ export function ActressImportSection({ javdbConfigured }: { javdbConfigured: boo
           </CardDescription>
         </div>
         <CardAction className="max-sm:col-start-1 max-sm:row-start-2">
-          <Button variant="outline" className={ROW_ACTION_SIZE} disabled={loading || importing} onClick={() => void load()}>
-            {loading ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : null}
+          <Button variant="outline" className={ROW_ACTION_SIZE} disabled={busy} onClick={() => void load()}>
+            {loading || initialLoading ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : null}
             重读名单
           </Button>
         </CardAction>
@@ -739,7 +743,7 @@ export function ActressImportSection({ javdbConfigured }: { javdbConfigured: boo
           </Notice>
         ) : null}
 
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <search className="flex flex-col gap-2 sm:flex-row sm:items-end">
           <div className="min-w-0 flex-1">
             <label htmlFor="actress-import-search" className="mb-1.5 block text-xs font-medium">
               搜索名字或 id
@@ -756,6 +760,9 @@ export function ActressImportSection({ javdbConfigured }: { javdbConfigured: boo
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="七澤"
                 autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 className="pl-8"
               />
             </div>
@@ -769,7 +776,7 @@ export function ActressImportSection({ javdbConfigured }: { javdbConfigured: boo
           >
             {allSelected ? "清空勾选" : `全选可导入（${selectable.length}）`}
           </Button>
-        </div>
+        </search>
 
         <div className="-mx-4 px-4 md:min-h-0 md:flex-1 md:overflow-y-auto">
           {list === null && error === null ? (

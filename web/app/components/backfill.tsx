@@ -47,7 +47,8 @@ export function BackfillSection() {
   const [shown, setShown] = React.useState(BACKFILL_PAGE);
   // 待确认的那一批：批量是「当前筛选的前 50 个」，单行就是那一个。
   const [pending, setPending] = React.useState<{ numbers: string[]; batch: boolean } | null>(null);
-  const [running, setRunning] = React.useState(false);
+  const [runningScope, setRunningScope] = React.useState<"batch" | string | null>(null);
+  const running = runningScope !== null;
   const receiptsState = useReceipts();
   const now = useNow();
   const searchRef = React.useRef<HTMLInputElement>(null);
@@ -113,9 +114,9 @@ export function BackfillSection() {
   const batch = React.useMemo(() => nextBackfillBatch(rows), [rows]);
   const visible = rows.slice(0, shown);
 
-  const run = async (numbers: string[]) => {
+  const run = async (numbers: string[], scope: "batch" | string) => {
     if (running || numbers.length === 0) return;
-    setRunning(true);
+    setRunningScope(scope);
 
     const outcomes: BackfillOutcome[] = [];
     for (const number of numbers) {
@@ -145,7 +146,7 @@ export function BackfillSection() {
       RECEIPT_CEILING,
     );
 
-    setRunning(false);
+    setRunningScope(null);
     // 成功的行随下一次扫描消失：列表与任务表是同一份真相的两个视图。
     await load();
   };
@@ -158,7 +159,7 @@ export function BackfillSection() {
     <Card role="region" aria-labelledby="backfill-heading" aria-busy={running} className="overflow-visible">
       <CardHeader className="sticky top-0 z-10 rounded-t-xl border-b bg-card">
         <div>
-          <CardTitle as="h2" id="backfill-heading">
+          <CardTitle as="h2" id="backfill-heading" tabIndex={-1} className="outline-none">
             补录目录
           </CardTitle>
           <CardDescription className="mt-1 text-xs leading-relaxed">
@@ -174,7 +175,7 @@ export function BackfillSection() {
               disabled={running}
               onClick={() => setPending({ numbers: batch.map((dir) => dir.number), batch: true })}
             >
-              {running ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : null}
+              {runningScope === "batch" ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : null}
               每批补录 {batch.length} 个
             </Button>
           ) : (
@@ -213,7 +214,7 @@ export function BackfillSection() {
               onDismiss={receiptsState.dismiss}
             />
 
-            <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end">
+            <search className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end">
               <div className="min-w-0 flex-1">
                 <label htmlFor={searchID} className="mb-1.5 block text-xs font-medium">
                   搜索番号
@@ -237,6 +238,9 @@ export function BackfillSection() {
                     }}
                     placeholder="ABF-017"
                     autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     className="pl-8"
                   />
                 </div>
@@ -252,7 +256,7 @@ export function BackfillSection() {
                     setFilter((current) => ({ ...current, prefix: event.target.value }));
                     setShown(BACKFILL_PAGE);
                   }}
-                  className="h-8 w-full rounded-lg border bg-card px-2 text-[0.8125rem] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring max-md:h-11"
+                  className="min-h-11 w-full rounded-lg border bg-card px-2 text-[0.8125rem] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:min-h-8"
                 >
                   <option value="">全部前缀（{groups.length}）</option>
                   {groups.map((group) => (
@@ -262,7 +266,7 @@ export function BackfillSection() {
                   ))}
                 </select>
               </div>
-            </div>
+            </search>
 
             {pending ? (
               <div className="mb-3">
@@ -276,8 +280,9 @@ export function BackfillSection() {
                   onCancel={() => setPending(null)}
                   onConfirm={() => {
                     const numbers = pending.numbers;
+                    const scope = pending.batch ? "batch" : numbers[0];
                     setPending(null);
-                    void run(numbers);
+                    void run(numbers, scope);
                   }}
                 />
               </div>
@@ -307,7 +312,7 @@ export function BackfillSection() {
                       <span className="text-xs tabular-nums text-muted-foreground">
                         {dir.videos} 个视频
                       </span>
-                      <Badge variant="outline" className="font-normal">
+                      <Badge variant="tag" className="font-normal">
                         {backfillPrefix(dir.number)}
                       </Badge>
                     </div>
@@ -320,6 +325,9 @@ export function BackfillSection() {
                         setPending({ numbers: [dir.number], batch: false });
                       }}
                     >
+                      {runningScope === dir.number ? (
+                        <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                      ) : null}
                       补录
                     </RowAction>
                   </div>

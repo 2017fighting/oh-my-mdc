@@ -132,8 +132,18 @@
   html {
     @apply font-sans;
     caret-color: var(--foreground);
+    /* 粘性卡头（TaskCard / BackfillSection）下 Shift+Tab 逆向聚焦时，预留顶部空间避免焦点被挡住。 */
+    scroll-padding-top: 6rem;
     /* 滚动条拇指随主题换边；不动画（WebKit 换色会闪）。 */
     scrollbar-color: light-dark(oklch(0.78 0 0), oklch(0.38 0 0)) transparent;
+  }
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: var(--scrim);
   }
   h1,
   h2,
@@ -153,9 +163,8 @@
   }
 }
 
-/* 减弱动效：过渡直接落地，按下位移取消；加载旋转是进度信号，只放慢不消灭。 */
+/* 减弱动效：位移动效直接落地，按下位移取消；颜色过渡保留，加载旋转是进度信号，只放慢不消灭。 */
 @media (prefers-reduced-motion: reduce) {
-  .transition-colors,
   .transition-all,
   .transition-transform {
     transition-duration: 0.01ms;
@@ -165,5 +174,47 @@
   }
   .animate-spin {
     animation-duration: 2.4s;
+  }
+}
+
+/* 窄屏横向筛选条溢出渐隐提示（scrollability-affordance-hints）：
+   纯 CSS scroll-driven animation，无额外 DOM 与 JS 监听；内容放得下或不支持时无渐隐。 */
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes reveal-fade-start {
+  to {
+    --fade-start: var(--fade-size);
+  }
+}
+
+@keyframes hide-fade-end {
+  from {
+    --fade-end: var(--fade-size);
+  }
+}
+
+@media (width < 40rem) {
+  @supports (animation-timeline: scroll(self inline)) {
+    .filter-scroll-fade {
+      --fade-size: 1.5rem;
+      scroll-padding-inline: var(--fade-size);
+      mask:
+        linear-gradient(black, black) no-clip subtract,
+        linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100% no-repeat no-clip,
+        linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100% no-repeat no-clip;
+      animation: reveal-fade-start linear both, hide-fade-end linear both;
+      animation-timeline: scroll(self inline);
+      animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+    }
   }
 }

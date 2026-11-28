@@ -14,11 +14,11 @@ import { Button } from "~/components/ui/button";
  * 再从 panel.tsx 拿这几个词就要把两个文件连成环。
  */
 
-/** 行内动作：md 以下 44px 热区 + 13px 字，md 起 28px + 12px。 */
-export const ROW_ACTION_SIZE = "h-11 px-3 dense md:h-7 md:px-2.5 md:text-xs";
+/** 行内动作：md 以下 44px 热区 + 13px 字，md 起 28px + 12px（min-h 允许字号放大时不裁切）。 */
+export const ROW_ACTION_SIZE = "min-h-11 py-1.5 px-3 dense md:min-h-7 md:py-1 md:px-2.5 md:text-xs";
 
 /** 面板与错误块里的主按钮：比行内动作高 4px（md 起 32px），字号同族。 */
-export const PANEL_ACTION_SIZE = "h-11 px-3 dense md:h-8 md:px-2.5 md:text-sm";
+export const PANEL_ACTION_SIZE = "min-h-11 py-1.5 px-3 dense md:min-h-8 md:py-1 md:px-2.5 md:text-sm";
 
 /**
  * RowAction 是行内动作的唯一尺寸：手机上一律 44px 热区（值班时是单手刷屏，36px 的

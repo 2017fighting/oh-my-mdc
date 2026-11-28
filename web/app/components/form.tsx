@@ -34,6 +34,7 @@ export function Field({
   children: React.ReactNode;
 }) {
   const hintId = `${id}-hint`;
+  const errorId = `${id}-error`;
   return (
     <div className="block">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -49,7 +50,7 @@ export function Field({
       </div>
       <div className="mt-1.5">{children}</div>
       {error ? (
-        <p role="alert" className="mt-1 text-xs leading-relaxed text-status-danger-text">
+        <p id={errorId} role="alert" className="mt-1 text-xs leading-relaxed text-status-danger-text">
           {error}
         </p>
       ) : null}
@@ -69,7 +70,7 @@ export function TextInput({ className, mono, ...props }: TextInputProps) {
     <input
       {...props}
       className={cn(
-        "h-8 w-full rounded-lg border border-input bg-background px-2.5 text-base outline-none sm:dense",
+        "min-h-11 w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-base outline-none sm:dense md:min-h-8 md:py-1",
         "placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring",
         "disabled:cursor-not-allowed disabled:opacity-60",
         mono && "font-mono",
@@ -101,9 +102,9 @@ export function Toggle({
     <div className="flex items-start justify-between gap-4 border-t border-border/70 pt-3 first:border-t-0 first:pt-0">
       <div className="min-w-0">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span id={`${id}-label`} className="dense font-medium">
+          <label htmlFor={id} className="cursor-pointer dense font-medium">
             {label}
-          </span>
+          </label>
           {dirty ? <DirtyMark /> : null}
         </div>
         {desc ? (
@@ -113,10 +114,10 @@ export function Toggle({
         ) : null}
       </div>
       <button
+        id={id}
         type="button"
         role="switch"
         aria-checked={checked}
-        aria-labelledby={`${id}-label`}
         aria-describedby={desc ? descId : undefined}
         onClick={() => onChange(!checked)}
         className={cn(

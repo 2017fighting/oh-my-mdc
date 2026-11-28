@@ -520,13 +520,13 @@ export const api = {
   overview: () => request<Overview>("/api/overview"),
 
   /** 面板任务表：一行一任务，带版本摘要（规格 §8.4）。 */
-  tasks: (params: { state?: TaskState; q?: string; page?: number } = {}) => {
+  tasks: (params: { state?: TaskState; q?: string; page?: number } = {}, init?: RequestInit) => {
     const search = new URLSearchParams();
     if (params.state) search.set("state", params.state);
     if (params.q) search.set("q", params.q);
     if (params.page) search.set("page", String(params.page));
     const query = search.toString();
-    return request<TaskList>(`/api/tasks${query ? `?${query}` : ""}`);
+    return request<TaskList>(`/api/tasks${query ? `?${query}` : ""}`, init);
   },
 
   /** 抽屉数据：任务 + 版本列表 + 最近事件。 */
